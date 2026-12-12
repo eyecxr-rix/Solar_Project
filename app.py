@@ -1,4 +1,4 @@
-﻿import html
+import html
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -851,10 +851,49 @@ CURATED_NEARBY_HUBS = [
 ]
 
 
+def safe_float(val, default: float = 0.0) -> float:
+    try:
+        return default if val is None else float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_int(val, default: int = 0) -> int:
+    try:
+        return default if val is None else int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 @st.cache_resource(show_spinner=False)
 def load_solar_model():
+    # 1. Try loading pre-trained pickle safely
     if MODEL_PATH.exists():
-        return joblib.load(MODEL_PATH)
+        try:
+            return joblib.load(MODEL_PATH)
+        except Exception:
+            pass
+
+    # 2. Auto-rebuild RF ensemble from spg.csv if pickle fails (e.g., Python/sklearn version mismatch)
+    if CSV_PATH.exists():
+        try:
+            from sklearn.ensemble import RandomForestRegressor
+
+            df = pd.read_csv(CSV_PATH)
+            available_features = [c for c in FEATURE_COLUMNS if c in df.columns]
+            target_col = (
+                "generated_power_kw"
+                if "generated_power_kw" in df.columns
+                else next((c for c in df.columns if c not in available_features), None)
+            )
+            if available_features and target_col:
+                clean_df = df[available_features + [target_col]].dropna()
+                rf = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+                rf.fit(clean_df[available_features], clean_df[target_col])
+                return rf
+        except Exception:
+            pass
+
     return None
 
 
@@ -981,19 +1020,22 @@ def compute_solar_angles(lat: float, lon: float, dt_utc: datetime, panel_tilt: f
 
 
 def build_feature_vector(telemetry_dict: dict) -> pd.DataFrame:
-    row = {col: float(telemetry_dict.get(col, DEFAULT_TELEMETRY[col])) for col in FEATURE_COLUMNS}
+    row = {col: safe_float(telemetry_dict.get(col), DEFAULT_TELEMETRY[col]) for col in FEATURE_COLUMNS}
     if model is not None and hasattr(model, "feature_names_in_"):
         return pd.DataFrame([row])[[c for c in model.feature_names_in_ if c in row]]
     return pd.DataFrame([row])[FEATURE_COLUMNS]
 
 
 def predict_power_kw(telemetry_dict: dict, is_day: int = 1, geometry_scale: float = 1.0) -> float:
-    rad = float(telemetry_dict.get("shortwave_radiation_backwards_sfc", 0.0))
+    rad = safe_float(telemetry_dict.get("shortwave_radiation_backwards_sfc"), 0.0)
     if is_day == 0 or rad <= 0.0:
         return 0.0
     if model is None:
         return max(0.0, rad * 2.45 * geometry_scale)
-    return max(0.0, float(model.predict(build_feature_vector(telemetry_dict))[0]) * geometry_scale)
+    try:
+        return max(0.0, float(model.predict(build_feature_vector(telemetry_dict))[0]) * geometry_scale)
+    except Exception:
+        return max(0.0, rad * 2.45 * geometry_scale)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -1160,14 +1202,14 @@ def fetch_nasa_power_recent(lat: float, lon: float):
                 if rad_val is None or float(rad_val) < -90:
                     continue
                 dt_obj = datetime.strptime(str(ts_key), "%Y%m%d%H").replace(tzinfo=timezone.utc)
-                ws_raw = float(param.get("WS10M", {}).get(ts_key, 3.2))
+                ws_raw = safe_float(param.get("WS10M", {}).get(ts_key), 3.2)
                 ws = max(0.0, (ws_raw if ws_raw > -90 else 3.0) * 3.6)
-                ps = float(param.get("PS", {}).get(ts_key, 101.3))
+                ps = safe_float(param.get("PS", {}).get(ts_key), 101.3)
                 zen, az, aoi = compute_solar_angles(lat, lon, dt_obj)
 
-                t2m_raw = float(param.get("T2M", {}).get(ts_key, 24.0))
-                rh_raw = float(param.get("RH2M", {}).get(ts_key, 55.0))
-                prec_raw = float(param.get("PRECTOTCORR", {}).get(ts_key, 0.0))
+                t2m_raw = safe_float(param.get("T2M", {}).get(ts_key), 24.0)
+                rh_raw = safe_float(param.get("RH2M", {}).get(ts_key), 55.0)
+                prec_raw = safe_float(param.get("PRECTOTCORR", {}).get(ts_key), 0.0)
 
                 tele = dict(DEFAULT_TELEMETRY)
                 tele.update(
@@ -1178,11 +1220,11 @@ def fetch_nasa_power_recent(lat: float, lon: float):
                         "total_precipitation_sfc": max(0.0, prec_raw if prec_raw > -90 else 0.0),
                         "shortwave_radiation_backwards_sfc": float(rad_val),
                         "wind_speed_10_m_above_gnd": ws,
-                        "wind_direction_10_m_above_gnd": float(param.get("WD10M", {}).get(ts_key, 180.0)),
+                        "wind_direction_10_m_above_gnd": safe_float(param.get("WD10M", {}).get(ts_key), 180.0),
                         "wind_speed_80_m_above_gnd": ws * 1.18,
-                        "wind_direction_80_m_above_gnd": float(param.get("WD10M", {}).get(ts_key, 180.0)),
+                        "wind_direction_80_m_above_gnd": safe_float(param.get("WD10M", {}).get(ts_key), 180.0),
                         "wind_speed_900_mb": ws * 1.25,
-                        "wind_direction_900_mb": float(param.get("WD10M", {}).get(ts_key, 180.0)),
+                        "wind_direction_900_mb": safe_float(param.get("WD10M", {}).get(ts_key), 180.0),
                         "wind_gust_10_m_above_gnd": ws * 1.35,
                         "zenith": zen,
                         "azimuth": az,
@@ -1218,22 +1260,23 @@ def fetch_nasa_power_recent(lat: float, lon: float):
             h, records = r_era.json().get("hourly", {}), []
             for i, t_str in enumerate(h.get("time", [])):
                 dt_obj = pd.to_datetime(t_str).to_pydatetime().replace(tzinfo=timezone.utc)
-                rad_v, ws = float(h["shortwave_radiation"][i] or 0.0), float(h["wind_speed_10m"][i] or 8.0)
+                rad_v = safe_float(h["shortwave_radiation"][i], 0.0)
+                ws = safe_float(h["wind_speed_10m"][i], 8.0)
                 zen, az, aoi = compute_solar_angles(lat, lon, dt_obj)
                 tele = dict(DEFAULT_TELEMETRY)
                 tele.update(
                     {
-                        "temperature_2_m_above_gnd": float(h["temperature_2m"][i] or 24.0),
-                        "relative_humidity_2_m_above_gnd": float(h["relative_humidity_2m"][i] or 55.0),
-                        "mean_sea_level_pressure_MSL": float(h["pressure_msl"][i] or 1013.0),
-                        "total_precipitation_sfc": float(h["precipitation"][i] or 0.0),
+                        "temperature_2_m_above_gnd": safe_float(h["temperature_2m"][i], 24.0),
+                        "relative_humidity_2_m_above_gnd": safe_float(h["relative_humidity_2m"][i], 55.0),
+                        "mean_sea_level_pressure_MSL": safe_float(h["pressure_msl"][i], 1013.0),
+                        "total_precipitation_sfc": safe_float(h["precipitation"][i], 0.0),
                         "shortwave_radiation_backwards_sfc": rad_v,
                         "wind_speed_10_m_above_gnd": ws,
-                        "wind_direction_10_m_above_gnd": float(h["wind_direction_10m"][i] or 180.0),
+                        "wind_direction_10_m_above_gnd": safe_float(h["wind_direction_10m"][i], 180.0),
                         "wind_speed_80_m_above_gnd": ws * 1.18,
-                        "wind_direction_80_m_above_gnd": float(h["wind_direction_10m"][i] or 180.0),
+                        "wind_direction_80_m_above_gnd": safe_float(h["wind_direction_10m"][i], 180.0),
                         "wind_speed_900_mb": ws * 1.25,
-                        "wind_direction_900_mb": float(h["wind_direction_10m"][i] or 180.0),
+                        "wind_direction_900_mb": safe_float(h["wind_direction_10m"][i], 180.0),
                         "wind_gust_10_m_above_gnd": ws * 1.35,
                         "zenith": zen,
                         "azimuth": az,
@@ -1654,18 +1697,18 @@ with tab_live:
             tz_name, current_block, hourly_block = "UTC", {}, {}
 
         using_noon_sim = False
-        eff_rad = float(current_block.get("shortwave_radiation", 0.0))
-        eff_is_day = int(current_block.get("is_day", 0))
-        eff_temp = float(current_block.get("temperature_2m", 25.0))
-        eff_rh = float(current_block.get("relative_humidity_2m", 60.0))
-        eff_cloud = float(current_block.get("cloud_cover", 10.0))
-        eff_wind10 = float(current_block.get("wind_speed_10m", 5.0))
-        eff_wdir10 = float(current_block.get("wind_direction_10m", 180.0))
-        eff_pres = float(current_block.get("pressure_msl", 1013.0))
-        eff_precip = float(current_block.get("precipitation", 0.0))
-        eff_cl_low = float(current_block.get("cloud_cover_low", 0.0))
-        eff_cl_mid = float(current_block.get("cloud_cover_mid", 0.0))
-        eff_cl_high = float(current_block.get("cloud_cover_high", 0.0))
+        eff_rad = safe_float(current_block.get("shortwave_radiation"), 0.0)
+        eff_is_day = safe_int(current_block.get("is_day"), 0)
+        eff_temp = safe_float(current_block.get("temperature_2m"), 25.0)
+        eff_rh = safe_float(current_block.get("relative_humidity_2m"), 60.0)
+        eff_cloud = safe_float(current_block.get("cloud_cover"), 10.0)
+        eff_wind10 = safe_float(current_block.get("wind_speed_10m"), 5.0)
+        eff_wdir10 = safe_float(current_block.get("wind_direction_10m"), 180.0)
+        eff_pres = safe_float(current_block.get("pressure_msl"), 1013.0)
+        eff_precip = safe_float(current_block.get("precipitation"), 0.0)
+        eff_cl_low = safe_float(current_block.get("cloud_cover_low"), 0.0)
+        eff_cl_mid = safe_float(current_block.get("cloud_cover_mid"), 0.0)
+        eff_cl_high = safe_float(current_block.get("cloud_cover_high"), 0.0)
 
         times_list = hourly_block.get("time", [])
         if sim_noon and times_list:
@@ -1673,12 +1716,12 @@ with tab_live:
             if noon_indices:
                 idx0 = noon_indices[0]
                 using_noon_sim = True
-                eff_rad = float(hourly_block["shortwave_radiation"][idx0])
+                eff_rad = safe_float(hourly_block["shortwave_radiation"][idx0], eff_rad)
                 eff_is_day = 1
-                eff_temp = float(hourly_block["temperature_2m"][idx0])
-                eff_rh = float(hourly_block["relative_humidity_2m"][idx0])
-                eff_cloud = float(hourly_block["cloud_cover"][idx0])
-                eff_wind10 = float(hourly_block["wind_speed_10m"][idx0])
+                eff_temp = safe_float(hourly_block["temperature_2m"][idx0], eff_temp)
+                eff_rh = safe_float(hourly_block["relative_humidity_2m"][idx0], eff_rh)
+                eff_cloud = safe_float(hourly_block["cloud_cover"][idx0], eff_cloud)
+                eff_wind10 = safe_float(hourly_block["wind_speed_10m"][idx0], eff_wind10)
 
         zen_now, az_now, aoi_now = compute_solar_angles(
             lat_val,
@@ -1779,14 +1822,14 @@ with tab_live:
                 t_row = dict(active_telemetry)
                 t_row.update(
                     {
-                        "temperature_2_m_above_gnd": float(hourly_block["temperature_2m"][i]),
-                        "relative_humidity_2_m_above_gnd": float(hourly_block["relative_humidity_2m"][i]),
-                        "total_cloud_cover_sfc": float(hourly_block["cloud_cover"][i]),
-                        "shortwave_radiation_backwards_sfc": float(hourly_block["shortwave_radiation"][i]),
-                        "wind_speed_10_m_above_gnd": float(hourly_block["wind_speed_10m"][i]),
+                        "temperature_2_m_above_gnd": safe_float(hourly_block["temperature_2m"][i], eff_temp),
+                        "relative_humidity_2_m_above_gnd": safe_float(hourly_block["relative_humidity_2m"][i], eff_rh),
+                        "total_cloud_cover_sfc": safe_float(hourly_block["cloud_cover"][i], eff_cloud),
+                        "shortwave_radiation_backwards_sfc": safe_float(hourly_block["shortwave_radiation"][i], 0.0),
+                        "wind_speed_10_m_above_gnd": safe_float(hourly_block["wind_speed_10m"][i], eff_wind10),
                     }
                 )
-                preds_48.append(predict_power_kw(t_row, is_day=int(hourly_block["is_day"][i]), geometry_scale=geometry_factor))
+                preds_48.append(predict_power_kw(t_row, is_day=safe_int(hourly_block["is_day"][i], 0), geometry_scale=geometry_factor))
             df_48["power_kw"] = preds_48
             df_48["p90_upper"] = np.array(preds_48) * 1.10
             df_48["p10_lower"] = np.array(preds_48) * 0.90
